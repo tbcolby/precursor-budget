@@ -132,6 +132,16 @@ impl Date {
 
     pub fn add_days(&self, n: i64) -> Self { Date::from_days(self.to_days() + n) }
 
+    /// The same day in the month `delta` months away, clamped to that
+    /// month's length (Jan 31 + 1 month = Feb 28/29).
+    pub fn add_months(&self, delta: i32) -> Self {
+        let mut ym = self.year_month();
+        for _ in 0..delta.unsigned_abs() {
+            ym = if delta > 0 { ym.next() } else { ym.prev() };
+        }
+        Date { year: ym.year, month: ym.month, day: self.day.min(ym.days()) }
+    }
+
     /// Day of week, 0 = Monday … 6 = Sunday (ISO 8601).
     pub fn weekday(&self) -> u8 { (self.to_days() + 3).rem_euclid(7) as u8 }
 }

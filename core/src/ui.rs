@@ -5,7 +5,8 @@
 //!
 //! Every screen leaves on Backspace or F4 (the menu key `∴` never reaches
 //! apps). On text fields Backspace deletes a character and cancels only once
-//! the field is empty; F4 always cancels.
+//! the field is empty; F4 cancels, asking for a second press if something was
+//! typed or changed.
 
 use crate::date::{Date, YearMonth};
 use crate::entropy::Entropy;
@@ -155,6 +156,9 @@ pub struct Ui {
     confirm_from: Screen,
     settings_before: Option<Settings>,
     pending: Option<Pending>,
+    /// F4 was pressed on a form with changes; a second F4 throws them away.
+    discard_armed: bool,
+    form_changed: bool,
 }
 
 impl Ui {
@@ -176,17 +180,18 @@ impl Ui {
             confirm_from: Screen::List,
             settings_before: None,
             pending: None,
+            discard_armed: false,
+            form_changed: false,
         }
     }
 
     /// Update today's date (call on start and on foreground). If the clock
-    /// just became available, jump to the current month.
+    /// just became available, or the month on show was the current one, go to
+    /// the month it is now.
     pub fn set_today(&mut self, today: Option<Date>) {
-        if self.today.is_none() {
-            if let Some(d) = today {
-                self.month = d.year_month();
-                self.cursor = 0;
-            }
+        let following = self.today.is_none_or(|d| self.month.contains(d)) && self.screen == Screen::Summary;
+        if let Some(d) = today.filter(|d| following && !self.month.contains(*d)) {
+            self.set_month(d.year_month());
         }
         self.today = today;
     }
@@ -267,9 +272,26 @@ impl Ui {
         if self.pending.is_some() {
             return Effect::None; // waiting for the app to report a storage result
         }
-        if !matches!(input, Input::Char(_)) || self.screen != Screen::Form {
-            self.status.clear();
+        let form = self.screen == Screen::Form;
+        if form && input == Input::F(4) && self.form_changed && !self.discard_armed {
+            self.discard_armed = true;
+            self.status = "Not saved yet. F4 again throws it away.".into();
+            return Effect::None;
         }
+        self.discard_armed = false;
+        if !form {
+            self.form_changed = false;
+        }
+        self.status.clear();
+        let before = self.form.clone();
+        let effect = self.route(input, entropy);
+        if form {
+            self.form_changed |= self.form != Form { field: self.form.field, ..before };
+        }
+        effect
+    }
+
+    fn route<E: Entropy + ?Sized>(&mut self, input: Input, entropy: &mut E) -> Effect {
         match self.screen {
             Screen::Summary => self.key_summary(input),
             Screen::List => self.key_list(input),
@@ -400,6 +422,17 @@ impl Ui {
         self.screen = if self.form.editing.is_some() { Screen::View } else { self.form_from };
     }
 
+    /// What the keys do on the selected field of the form.
+    pub fn field_hint(&self) -> &'static str {
+        match self.form.field {
+            Field::Amount => "Type an amount, like 12.50",
+            Field::Kind | Field::Category => "←→ change",
+            Field::Date => "←→ a day   [ ] a month",
+            Field::Description => "Type a note, if you like",
+            Field::Save => "Enter saves",
+        }
+    }
+
     fn key_form<E: Entropy + ?Sized>(&mut self, input: Input, entropy: &mut E) -> Effect {
         let f = &mut self.form;
         match input {
@@ -414,7 +447,9 @@ impl Ui {
                 Field::Description if !f.description.is_empty() => {
                     f.description.pop();
                 }
-                _ => self.cancel_form(),
+                Field::Amount if f.description.is_empty() => self.cancel_form(),
+                // Anywhere else it steps back, so a stray press loses nothing.
+                _ => f.field = FIELDS[f.field.index().saturating_sub(1)],
             },
             Input::Left | Input::Right => {
                 let d: isize = if input == Input::Left { -1 } else { 1 };
@@ -437,6 +472,15 @@ impl Ui {
                     candidate.push(c);
                     if amount_input_ok(&candidate) {
                         f.amount = candidate;
+                    } else {
+                        // Say why: a comma dropped in silence turned 12,50 into 1250.
+                        self.status = match c {
+                            ',' => "Use . before the cents, and no commas",
+                            '0'..='9' if f.amount.contains('.') => "Only two digits after the point",
+                            '0'..='9' => "That's the most one entry can hold",
+                            _ => "Digits and one . only",
+                        }
+                        .into();
                     }
                 }
                 Field::Description => {
@@ -444,6 +488,11 @@ impl Ui {
                         f.description.push(c);
                     }
                 }
+                Field::Date => match c {
+                    '[' => f.date = f.date.add_months(-1),
+                    ']' => f.date = f.date.add_months(1),
+                    _ => {}
+                },
                 _ => {}
             },
             Input::F(_) => {}
@@ -465,7 +514,8 @@ impl Ui {
                 return Effect::None;
             }
         };
-        let f = self.form.clone();
+        let mut f = self.form.clone();
+        f.description = f.description.trim().to_string();
         let key = match &f.editing {
             Some(k) => {
                 let Some(idx) = self.entries.iter().position(|e| &e.key == k) else {
@@ -543,7 +593,8 @@ impl Ui {
                 }
                 self.entries.sort_by(|a, b| newest_first(&a.txn, &b.txn));
                 self.clamp_cursor();
-                self.status = format!("Save failed: {why}");
+                self.status = format!("Not saved: {why}");
+                self.form_changed = true;
                 self.screen = Screen::Form;
             }
         }

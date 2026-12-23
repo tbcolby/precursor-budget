@@ -83,8 +83,54 @@ fn f4_cancels_form_even_with_text() {
     assert_eq!(u.form.amount, "1");
     assert_eq!(u.screen, Screen::Form);
     key(&mut u, Input::F(4));
+    assert_eq!((u.screen, u.form.amount.as_str()), (Screen::Form, "1"), "asks first");
+    key(&mut u, Input::F(4));
     assert_eq!(u.screen, Screen::Summary);
     assert!(u.entries.is_empty());
+}
+
+#[test]
+fn backspace_on_another_field_loses_nothing() {
+    let mut u = ui();
+    key(&mut u, Input::Char('e'));
+    typ(&mut u, "12");
+    key(&mut u, Input::Down);
+    key(&mut u, Input::Down);
+    key(&mut u, Input::Backspace);
+    assert_eq!((u.screen, u.form.field, u.form.amount.as_str()), (Screen::Form, Field::Category, "12"));
+}
+
+/// 12,50 was typed as 1250 without a word.
+#[test]
+fn refused_keys_say_why() {
+    let mut u = ui();
+    key(&mut u, Input::Char('e'));
+    typ(&mut u, "12,");
+    assert!(u.status.contains("no commas"));
+    typ(&mut u, ".50");
+    assert_eq!(u.status, "");
+    typ(&mut u, "9");
+    assert!(u.status.contains("two digits"));
+    assert_eq!(u.form.amount, "12.50");
+}
+
+#[test]
+fn dates_move_by_month_and_the_current_month_moves_on() {
+    let mut u = Ui::new(Some(d(2026, 12, 31)));
+    key(&mut u, Input::Char('e'));
+    typ(&mut u, "5");
+    key(&mut u, Input::Down);
+    key(&mut u, Input::Down);
+    typ(&mut u, "]]");
+    assert_eq!(u.form.date, d(2027, 2, 28));
+    key(&mut u, Input::F(4));
+    key(&mut u, Input::F(4));
+    u.set_today(Some(d(2027, 1, 1)));
+    assert_eq!(u.month, YearMonth { year: 2027, month: 1 });
+    key(&mut u, Input::Left);
+    key(&mut u, Input::Left);
+    u.set_today(Some(d(2027, 2, 1)));
+    assert_eq!(u.month, YearMonth { year: 2026, month: 11 }, "looking at another month: stay there");
 }
 
 #[test]
@@ -108,6 +154,7 @@ fn zero_amount_is_refused_with_message() {
     assert_eq!(key(&mut u, Input::F(1)), Effect::None);
     assert_eq!(u.screen, Screen::Form);
     assert_eq!(u.status, "Amount must be more than 0");
+    key(&mut u, Input::F(4));
     key(&mut u, Input::F(4));
     key(&mut u, Input::Char('e'));
     assert_eq!(key(&mut u, Input::F(1)), Effect::None);
@@ -161,7 +208,7 @@ fn failed_save_rolls_back_and_reopens_form() {
     assert!(u.entries.is_empty());
     assert_eq!(u.screen, Screen::Form);
     assert_eq!(u.form.amount, "3");
-    assert_eq!(u.status, "Save failed: full");
+    assert_eq!(u.status, "Not saved: full");
 }
 
 #[test]

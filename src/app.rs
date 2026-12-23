@@ -4,10 +4,12 @@
 
 use budget_core::ledger::{category_totals, is_txn_key, month_totals, totals};
 use budget_core::money::format_amount;
-use budget_core::settings::SETTINGS_KEY;
+use budget_core::settings::{SettingsError, SETTINGS_KEY};
 use budget_core::ui::FIELDS;
 use budget_core::{Date, Effect, Entropy, EntropyError, Entry, Field, Input, Kind, Screen, Settings, Transaction, Ui};
-use gam::menu::Point;
+use core::fmt::Write;
+
+use gam::menu::{PixelColor, Point, TextBounds, TextView};
 use gam::GlyphStyle;
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
@@ -52,6 +54,17 @@ pub struct App {
     ui: Ui,
     list: ListState,
     visible_rows: usize,
+}
+
+/// `Store::write_bytes` deletes the old record first, so a write that fails
+/// (a full store) would lose it. Put the old one back if that happens.
+fn write_or_restore(store: &Store, key: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let old = store.read_bytes(key)?;
+    store.write_bytes(key, bytes).inspect_err(|_| {
+        if let Some(old) = old {
+            store.write_bytes(key, &old).ok();
+        }
+    })
 }
 
 impl App {
@@ -99,7 +112,15 @@ impl App {
         self.ui.set_entries(entries, unreadable);
         let settings = match self.store.read_bytes(SETTINGS_KEY) {
             Ok(None) => Ok(None),
-            Ok(Some(b)) => Settings::from_json(&b).map(Some).map_err(|e| log::warn!("settings unreadable: {:?}", e)),
+            Ok(Some(b)) => match Settings::from_json(&b) {
+                Ok(s) => Ok(Some(s)),
+                // Damaged: start over with the currency. Newer: leave it alone.
+                Err(SettingsError::Parse) => Ok(None),
+                Err(e) => {
+                    log::warn!("settings unreadable: {:?}", e);
+                    Err(())
+                }
+            },
             Err(e) => {
                 log::warn!("couldn't read settings: {:?}", e.kind());
                 Err(())
@@ -114,14 +135,14 @@ impl App {
             Effect::Leave => return Action::Leave,
             Effect::Persist(k) => {
                 let result = match self.ui.entry(&k) {
-                    Some(e) => self.store.write_bytes(&e.key, &e.txn.to_json()),
+                    Some(e) => write_or_restore(&self.store, &e.key, &e.txn.to_json()),
                     None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "record gone")),
                 };
                 match result {
                     Ok(()) => self.ui.on_persisted(Ok(())),
                     Err(e) => {
                         log::error!("persist failed: {:?}", e.kind());
-                        self.ui.on_persisted(Err(&e.kind().to_string()));
+                        self.ui.on_persisted(Err("storage is full or failing"));
                     }
                 }
             }
@@ -132,11 +153,11 @@ impl App {
                     self.ui.on_delete_failed(&e.kind().to_string());
                 }
             },
-            Effect::SaveSettings => match self.store.write_bytes(SETTINGS_KEY, &self.ui.settings.to_json()) {
+            Effect::SaveSettings => match write_or_restore(&self.store, SETTINGS_KEY, &self.ui.settings.to_json()) {
                 Ok(()) => self.ui.on_settings_saved(Ok(())),
                 Err(e) => {
                     log::error!("settings save failed: {:?}", e.kind());
-                    self.ui.on_settings_saved(Err(&e.kind().to_string()));
+                    self.ui.on_settings_saved(Err("storage is full or failing"));
                 }
             },
         }
@@ -161,7 +182,7 @@ impl App {
             bottom -= h;
         }
         if self.ui.unreadable > 0 {
-            let msg = format!("{} unreadable record(s) left untouched", self.ui.unreadable);
+            let msg = format!("Couldn't read {} saved entries. They were left alone.", self.ui.unreadable);
             self.canvas.text(bottom - h, GlyphStyle::Small, &msg);
             bottom -= h;
         }
@@ -181,81 +202,136 @@ impl App {
         self.canvas.flush();
     }
 
+    /// Text ending at the right margin. Draw it before anything else on the line.
+    fn right(&self, y: isize, style: GlyphStyle, text: &str) {
+        let w = self.canvas.size().x;
+        let mut tv = TextView::new(self.canvas.gid(), TextBounds::GrowableFromTr(Point::new(w - MARGIN - 4, y), 200));
+        tv.style = style;
+        tv.clear_area = false;
+        tv.draw_border = false;
+        tv.margin = Point::new(0, 0);
+        write!(tv.text, "{text}").ok();
+        self.canvas.gam().post_textview(&mut tv).ok();
+    }
+
+    /// Text from `x`, on a line that already has something at the right.
+    fn left(&self, x: isize, y: isize, right: isize, style: GlyphStyle, text: &str) {
+        self.canvas.text_in(Point::new(x, y), Point::new(right, y + self.canvas.line_height(style)), style, text);
+    }
+
     fn draw_summary(&self) {
         let month = self.ui.month;
-        let mut y = self.canvas.header(&format!("Budget · {month}"));
-        let bottom = self.footer_and_status("←→ month · I/E add · ⏎ list · F2 set · ⌫ quit");
+        let c = &self.canvas;
+        let w = c.size().x;
+        let mut y = c.header(&format!("Budget · {month}")) + 6;
+        let bottom = self.footer_and_status("←→ month · E spend · I earn · Enter list · S settings");
         let txns = self.ui.entries.iter().map(|e| &e.txn);
         let t = month_totals(txns.clone(), month);
-        for (label, v) in [("Income", t.income), ("Expenses", t.expense), ("Net", t.net())] {
-            y += self.canvas.text(y, GlyphStyle::Regular, &format!("{label:<10}{}", self.money(v)));
+        let (small, reg, bold) =
+            (c.line_height(GlyphStyle::Small), c.line_height(GlyphStyle::Regular), c.line_height(GlyphStyle::Bold));
+        // The answer first: what is left of the month.
+        let net = self.money(t.net());
+        let style = if net.chars().count() <= 14 { GlyphStyle::ExtraLarge } else { GlyphStyle::Bold };
+        let big = c.line_height(style);
+        c.text_centered(Point::new(MARGIN, y), Point::new(w - MARGIN, y + small), GlyphStyle::Small, if t.net() < 0 { "overspent this month" } else { "left this month" });
+        y += small + 4;
+        c.text_centered(Point::new(MARGIN, y), Point::new(w - MARGIN, y + big), style, &net);
+        y += big + 8;
+        for (label, v) in [("Income", t.income), ("Spending", t.expense)] {
+            self.right(y, GlyphStyle::Regular, &self.money(v));
+            self.left(MARGIN, y, 90, GlyphStyle::Regular, label);
+            y += reg + 4;
         }
-        y += self.canvas.text(y, GlyphStyle::Small, &format!("{} transaction(s) this month", t.count));
+        let all = totals(txns.clone());
+        let all_y = bottom - small;
+        self.right(all_y, GlyphStyle::Small, &self.money(all.net()));
+        self.left(MARGIN, all_y, 150, GlyphStyle::Small, "Balance, all months");
+        y += 4;
+        c.line(Point::new(MARGIN, y), Point::new(w - MARGIN, y));
         y += 6;
-        let cats = category_totals(txns.clone(), month, Kind::Expense);
-        if !cats.is_empty() {
-            y += self.canvas.text(y, GlyphStyle::Bold, "Spending by category");
-            let h = self.canvas.line_height(GlyphStyle::Regular);
-            let all_h = self.canvas.line_height(GlyphStyle::Small) + 6;
-            for (cat, sum) in cats {
-                if y + h > bottom - all_h {
-                    break;
-                }
-                y += self.canvas.text(y, GlyphStyle::Regular, &format!("  {:<10}{}", cat.label(), self.money(sum)));
-            }
+        let cats = category_totals(txns, month, Kind::Expense);
+        if cats.is_empty() {
+            let text = if t.count == 0 { "Nothing yet. E adds spending, I adds income." } else { "Nothing spent this month." };
+            c.text(y, GlyphStyle::Regular, text);
+            return;
         }
-        let all = totals(txns);
-        let line = format!("All-time balance {}", self.money(all.net()));
-        self.canvas.text(bottom - self.canvas.line_height(GlyphStyle::Small), GlyphStyle::Small, &line);
+        self.right(y, GlyphStyle::Small, &if t.count == 1 { "1 entry".to_string() } else { format!("{} entries", t.count) });
+        self.left(MARGIN, y, 200, GlyphStyle::Bold, "Where it went");
+        y += bold + 4;
+        let most = cats[0].1.max(1);
+        for (cat, sum) in cats {
+            if y + reg + 10 > all_y {
+                break;
+            }
+            self.right(y, GlyphStyle::Regular, &self.money(sum));
+            self.left(MARGIN, y, 110, GlyphStyle::Regular, cat.label());
+            // Bars compare the categories; the longest is the largest.
+            let len = ((w - 2 * MARGIN - 4) as i64).saturating_mul(sum) / most;
+            c.fill(Point::new(MARGIN, y + reg + 1), Point::new(MARGIN + len.max(1) as isize, y + reg + 5), PixelColor::Dark);
+            y += reg + 12;
+        }
     }
 
     fn draw_list(&mut self) {
         let idx = self.ui.month_entries();
         let top = self.canvas.header(&format!("{} ({})", self.ui.month, idx.len()));
-        let bottom = self.footer_and_status("↑↓ · ←→ month · ⏎ view · I/E add · D del · ⌫");
+        let mut bottom = self.footer_and_status("Enter view · ←→ month · E spend · I earn · D delete");
         if idx.is_empty() {
-            let w = self.canvas.size().x;
-            self.canvas.text_in(
-                Point::new(MARGIN, top + 10),
-                Point::new(w - MARGIN, bottom),
-                GlyphStyle::Regular,
-                "No transactions this month. I adds income, E adds an expense.",
-            );
+            self.canvas.text(top + 6, GlyphStyle::Regular, "Nothing yet. E adds spending, I adds income.");
             return;
         }
+        let clip = |s: &str, most: usize| {
+            if s.chars().count() > most { format!("{}…", s.chars().take(most - 1).collect::<String>()) } else { s.to_string() }
+        };
         let labels: Vec<String> = idx
             .iter()
             .map(|&i| {
                 let t = &self.ui.entries[i].txn;
-                format!(
-                    "{:02} {}{} {} {}",
-                    t.date.day,
-                    t.kind.sign(),
-                    self.money(t.amount as i64),
-                    t.category.label(),
-                    t.description
-                )
+                // Long amounts take room from the note.
+                let most = 22 - self.money(t.amount as i64).chars().count().saturating_sub(9).min(12);
+                format!("{:02}  {}", t.date.day, if t.description.is_empty() { t.category.label().into() } else { clip(&t.description, most) })
             })
             .collect();
+        let small = self.canvas.line_height(GlyphStyle::Small);
+        if let Some(e) = self.ui.cursor_entry() {
+            let t = &e.txn;
+            let text = if t.description.is_empty() { t.category.label().to_string() } else { format!("{}: {}", t.category.label(), t.description) };
+            self.canvas.text(bottom - small, GlyphStyle::Small, &text);
+            bottom -= small + 2;
+        }
         self.list.selected = self.ui.cursor;
         self.list.clamp(labels.len(), self.visible_rows);
         self.visible_rows = self.canvas.list(top, bottom, &labels, &self.list).max(1);
+        let row_h = self.canvas.line_height(GlyphStyle::Regular) + 4;
+        for (row, i) in self.list.visible_range(labels.len(), self.visible_rows).enumerate() {
+            let t = &self.ui.entries[idx[i]].txn;
+            let amount = format!("{}{}", t.kind.sign(), self.money(t.amount as i64));
+            self.right(top + row as isize * row_h + 2, GlyphStyle::Regular, &amount);
+        }
+    }
+
+    fn long_date(&self, d: Date) -> String {
+        const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        let today = if self.ui.today == Some(d) { " · today" } else { "" };
+        format!("{} {} {}{today}", DAYS[d.weekday() as usize], d.day, d.year_month())
     }
 
     fn draw_view(&self) {
         let mut y = self.canvas.header("Transaction");
-        self.footer_and_status("E edit · D delete · ⌫ back");
+        self.footer_and_status("E edit · D delete · F4 back");
         let Some(e) = self.ui.selected() else { return };
         let t = &e.txn;
         let rows = [
             ("Type", t.kind.label().to_string()),
             ("Amount", self.money(t.amount as i64)),
             ("Category", t.category.label().to_string()),
-            ("Date", t.date.to_string()),
+            ("Date", self.long_date(t.date)),
             ("Note", if t.description.is_empty() { "-".into() } else { t.description.clone() }),
         ];
         for (label, value) in rows {
-            y += self.canvas.text(y, GlyphStyle::Regular, &format!("{label:<10}{value}"));
+            let h = self.canvas.line_height(GlyphStyle::Regular);
+            self.left(MARGIN, y, 90, GlyphStyle::Regular, label);
+            y += self.canvas.text_in(Point::new(96, y), Point::new(self.canvas.size().x - MARGIN, y + 2 * h), GlyphStyle::Regular, &value).max(h) + 6;
         }
         if let Ok(Some(basis)) = self.store.basis_of(&e.key) {
             self.canvas.text(y + 6, GlyphStyle::Small, &format!("Stored in basis: {basis}"));
@@ -270,27 +346,30 @@ impl App {
             (None, Kind::Expense) => "New expense",
         };
         let mut y = self.canvas.header(title);
-        self.footer_and_status("↑↓ field · ←→ change · F1 save · F4 cancel");
+        self.footer_and_status("↑↓ field · F1 save · F4 cancel");
         for field in FIELDS {
             let value = match field {
                 Field::Kind => f.kind.label().to_string(),
                 Field::Amount => format!("{}{}", self.ui.currency(), f.amount),
                 Field::Category => f.category.label().to_string(),
-                Field::Date => f.date.to_string(),
+                Field::Date => self.long_date(f.date),
                 Field::Description => f.description.clone(),
                 Field::Save => String::new(),
             };
             let here = f.field == field;
             let marker = if here { "▸" } else { " " };
             let cursor = if here && matches!(field, Field::Amount | Field::Description) { "_" } else { "" };
-            let line = if field == Field::Save {
-                format!("{marker} {}", field.label())
-            } else {
-                format!("{marker} {:<9}{value}{cursor}", field.label())
-            };
-            y += self.canvas.text(y, GlyphStyle::Regular, &line);
+            let (w, h) = (self.canvas.size().x, self.canvas.line_height(GlyphStyle::Regular));
+            self.left(MARGIN + 2, y, 92, GlyphStyle::Regular, &format!("{marker} {}", field.label()));
+            // A long note wraps rather than hiding what is being typed.
+            let tall = if field == Field::Description { 2 * h } else { h };
+            if field != Field::Save {
+                self.canvas.text_in(Point::new(96, y), Point::new(w - MARGIN, y + tall), GlyphStyle::Regular, &format!("{value}{cursor}"));
+            }
+            y += tall + 6;
         }
         y += 8;
+        y += self.canvas.text(y, GlyphStyle::Small, self.ui.field_hint()) + 4;
         let basis = match &f.editing {
             Some(k) => self.store.basis_of(k).ok().flatten(),
             None => self.store.target_basis(),
@@ -306,13 +385,13 @@ impl App {
         let t = &e.txn;
         let line = format!("{} {}{} {}", t.date, t.kind.sign(), self.money(t.amount as i64), t.category.label());
         y += self.canvas.text(y, GlyphStyle::Regular, &line);
-        self.canvas.text(y + 6, GlyphStyle::Small, "Removes the transaction's PDDB record.");
+        self.canvas.text(y + 6, GlyphStyle::Small, "This can't be undone.");
     }
 
     fn draw_settings(&self) {
         let mut y = self.canvas.header("Settings");
-        self.footer_and_status("←→ change · ⏎/⌫ done");
-        let line = format!("▸ Currency  ‹ {} ›", self.ui.settings.currency_label());
+        self.footer_and_status("←→ change · Enter done");
+        let line = format!("▸ Currency   {}", self.ui.settings.currency_label());
         y += self.canvas.text(y, GlyphStyle::Regular, &line);
         self.canvas.text(y + 6, GlyphStyle::Small, "Display only. Amounts always have two decimal places.");
     }

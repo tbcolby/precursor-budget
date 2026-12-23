@@ -6,7 +6,7 @@ A personal income and expense ledger for the [Precursor](https://precursor.dev).
 
 - **Income and expenses** with categories per type. Expense: Food, Housing, Transport, Health, Shopping, Bills, Other. Income: Salary, Freelance, Gift, Other.
 - **Dated transactions.** New entries default to today's date (from the device clock); the date can be moved a day at a time.
-- **Monthly summary**: income, expenses and net for the month, spending by category (largest first), and the all-time balance. ← → move between months, rolling over years.
+- **Monthly summary**: income, expenses and net for the month, spending by category (largest first, with bars to compare), and the all-time balance. ← → move between months, rolling over years.
 - **Transaction list** for the month, newest first. View, edit in place, or delete.
 - **Exact money.** Amounts are integer cents (`u64`), typed as `12`, `12.5` or `12.50`, up to 999,999,999.99. Nothing uses floating point and nothing can overflow; out-of-range input is refused with a message.
 - **Currency symbol** setting ($, €, £ or none). Display only; amounts always have two decimal places.
@@ -32,11 +32,12 @@ A personal income and expense ledger for the [Precursor](https://precursor.dev).
 | | Enter, Backspace / F4 | Back to list |
 | Add / edit | ↑ ↓ | Move between fields |
 | | ← → or Enter | Type: toggle. Category: cycle. Date: −/+ one day |
-| | digits, `.` | Amount |
+| | digits, `.` | Amount (a point before the cents, no commas) |
+| | [ ] | Date: a month back or on |
 | | type | Note (up to 30 characters) |
 | | F1, or Enter on [Save] | Save |
-| | Backspace | Delete a character; on an empty or non-text field, cancel |
-| | F4 | Cancel |
+| | Backspace | Delete a character; on an empty amount with no note, cancel; elsewhere, back one field |
+| | F4 | Cancel; asks for a second F4 if anything was changed |
 | Delete | Y | Delete; any other key cancels |
 | Settings | ← → | Change currency symbol |
 | | Enter, Backspace / F4 | Done |
@@ -52,10 +53,10 @@ PDDB dictionary `budget.ledger`:
 
 Behaviour:
 
-- Each change writes only the affected record (delete, recreate, sync). Nothing is rewritten when the app loses focus.
+- Each change writes only the affected record (delete, recreate, sync). If a write fails, the old record is put back and the form reopens. Nothing is rewritten when the app loses focus.
 - New records go to the most recently unlocked basis, shown on the add form ("Saves to basis"). Edits rewrite a record in its own basis; the view screen shows which basis holds it.
 - When a basis is locked or unlocked the ledger is reloaded, so transactions from a locked basis leave memory and the screen, and any form in progress is discarded.
-- A record that can't be parsed, fails validation, or was written by a newer version is counted as unreadable (shown on screen) and left untouched. Unreadable settings are never overwritten.
+- A record that can't be parsed, fails validation, or was written by a newer version is counted as unreadable (shown on screen) and left untouched. Settings from a newer version are never overwritten; damaged ones start again at `$`.
 - Delete removes the record's PDDB key and syncs. The PDDB does not overwrite old flash pages immediately, so this is not secure erasure.
 
 ## Limitations
