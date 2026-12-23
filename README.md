@@ -6,8 +6,10 @@ A personal income and expense ledger for the [Precursor](https://precursor.dev).
 
 - **Income and expenses** with categories per type. Expense: Food, Housing, Transport, Health, Shopping, Bills, Other. Income: Salary, Freelance, Gift, Other.
 - **Dated transactions.** New entries default to today's date (from the device clock); the date can be moved a day at a time.
-- **Monthly summary**: income, expenses and net for the month, spending by category (largest first, with bars to compare), and the all-time balance. ← → move between months, rolling over years.
+- **Monthly summary**: what is left of the month and how much that is a day, spending drawn day by day with the month before dotted behind it, spending by category (largest first, with bars to compare), and the all-time balance. ← → move between months, rolling over years.
 - **Transaction list** for the month, newest first. View, edit in place, or delete.
+- **The year**: what came in and went out in each of twelve months, side by side.
+- **Find** entries from any month by note, category or date, with their total: what has cheese cost so far?
 - **Exact money.** Amounts are integer cents (`u64`), typed as `12`, `12.5` or `12.50`, up to 999,999,999.99. Nothing uses floating point and nothing can overflow; out-of-range input is refused with a message.
 - **Monthly limits** per spending category, set in Settings. The summary shows how much of each is used, and by how much it is over.
 - **This month against last**: what had been spent by the same day a month earlier.
@@ -22,6 +24,8 @@ A personal income and expense ledger for the [Precursor](https://precursor.dev).
 | | T | Jump to the current month |
 | | I / E | Add income / expense |
 | | Enter or L | Transaction list |
+| | Y | The year |
+| | F or / | Find (also in the list) |
 | | F2 or S | Settings: currency and limits |
 | | Backspace / F4 | Leave the app |
 | List | ↑ ↓ | Move |
@@ -34,6 +38,11 @@ A personal income and expense ledger for the [Precursor](https://precursor.dev).
 | View | E / R | Edit / same again |
 | | D | Delete (asks Y to confirm) |
 | | Enter, Backspace / F4 | Back to list |
+| Year | ↑ ↓ / ← → | Move a month / a year |
+| | T | The current month |
+| | Enter, Backspace / F4 | Open the marked month |
+| Find | type, ↑ ↓, Enter | Find, choose, view |
+| | Backspace / F4 | Delete a character, or back when empty / back |
 | Add / edit | ↑ ↓ | Move between fields |
 | | ← → or Enter | Type: toggle. Category: cycle. Date: −/+ one day |
 | | digits, `.` | Amount (a point before the cents, no commas) |
@@ -59,7 +68,7 @@ PDDB dictionary `budget.ledger`:
 
 Behaviour:
 
-- Each change writes only the affected record (delete, recreate, sync). If a write fails, the old record is put back and the form reopens. Nothing is rewritten when the app loses focus.
+- Each change writes only the affected record (the new version is written next to the old one first, so a power cut leaves one of the two). If a write fails, the old record stays and the form reopens. Nothing is rewritten when the app loses focus.
 - New records go to the most recently unlocked basis, shown on the add form ("Saves to basis"). Edits rewrite a record in its own basis; the view screen shows which basis holds it.
 - When a basis is locked or unlocked the ledger is reloaded, so transactions from a locked basis leave memory and the screen, and any form in progress is discarded.
 - A record that can't be parsed, fails validation, or was written by a newer version is counted as unreadable (shown on screen) and left untouched. Settings from a newer version are never overwritten; damaged ones start again at `$` without limits (damaged limits alone leave the currency).
@@ -68,10 +77,11 @@ Behaviour:
 ## Limitations
 
 - If the device clock (time zone) has not been set, there is no "today": the summary opens on the month of the newest transaction (or January 2026) and new entries default to the first of the shown month. Set the time in the Precursor preferences and the app picks it up next time it comes to the front.
-- No CSV or other export, no transactions that repeat by themselves, no search.
+- No CSV or other export, no transactions that repeat by themselves.
 - Category lists are fixed.
 - The 0.1.0 keys (`budget.data` / `transactions`, `config`) are not migrated: that version never compiled, so no device has such data.
-- Renode capture not yet run. `capture.py` is written but not executed; verification so far is the hosted build, clippy, lint and the host tests in `core/`.
+- The more entries, the longer a save: about 1.4 s with 280 of them (counted in an emulator). It is one PDDB key per entry.
+- **Not tested on a real device.** Used on real Xous in an emulator, with records written by the version before and with damaged ones.
 
 ## Build and test
 

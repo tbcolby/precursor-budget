@@ -1,6 +1,6 @@
 [package]
 name = "budget"
-version = "0.2.0"
+version = "0.4.0"
 authors = ["Tyler Colby"]
 edition = "2021"
 description = "Budget Ledger for Precursor: income and expenses in integer cents, by month and category, one PDDB record per transaction"

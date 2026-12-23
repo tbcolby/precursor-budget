@@ -2,7 +2,7 @@
 //! made by `budget_core::Ui`; this file maps keys to it, carries out its
 //! effects against the PDDB, and draws its state.
 
-use budget_core::ledger::{category_totals, is_txn_key, month_totals, totals};
+use budget_core::ledger::{a_day, category_totals, is_txn_key, month_totals, spent_by_day, totals};
 use budget_core::money::format_amount;
 use budget_core::settings::{SettingsError, SETTINGS_KEY};
 use budget_core::ui::FIELDS;
@@ -53,17 +53,6 @@ pub struct App {
     ui: Ui,
     list: ListState,
     visible_rows: usize,
-}
-
-/// `Store::write_bytes` deletes the old record first, so a write that fails
-/// (a full store) would lose it. Put the old one back if that happens.
-fn write_or_restore(store: &Store, key: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let old = store.read_bytes(key)?;
-    store.write_bytes(key, bytes).inspect_err(|_| {
-        if let Some(old) = old {
-            store.write_bytes(key, &old).ok();
-        }
-    })
 }
 
 impl App {
@@ -134,7 +123,7 @@ impl App {
             Effect::Leave => return Action::Leave,
             Effect::Persist(k) => {
                 let result = match self.ui.entry(&k) {
-                    Some(e) => write_or_restore(&self.store, &e.key, &e.txn.to_json()),
+                    Some(e) => self.store.write_bytes(&e.key, &e.txn.to_json()),
                     None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "record gone")),
                 };
                 match result {
@@ -152,7 +141,7 @@ impl App {
                     self.ui.on_delete_failed(&e.kind().to_string());
                 }
             },
-            Effect::SaveSettings => match write_or_restore(&self.store, SETTINGS_KEY, &self.ui.settings.to_json()) {
+            Effect::SaveSettings => match self.store.write_bytes(SETTINGS_KEY, &self.ui.settings.to_json()) {
                 Ok(()) => self.ui.on_settings_saved(Ok(())),
                 Err(e) => {
                     log::error!("settings save failed: {:?}", e.kind());
@@ -197,6 +186,8 @@ impl App {
             Screen::Form => self.draw_form(),
             Screen::ConfirmDelete => self.draw_confirm(),
             Screen::Settings => self.draw_settings(),
+            Screen::Year => self.draw_year(),
+            Screen::Search => self.draw_search(),
         }
         self.canvas.flush();
     }
@@ -216,7 +207,7 @@ impl App {
         let c = &self.canvas;
         let w = c.size().x;
         let mut y = c.header(&format!("Budget · {month}")) + 6;
-        let bottom = self.footer_and_status("←→ month · E spend · I earn · Enter list · S limits");
+        let bottom = self.footer_and_status("←→ month · E spend · I earn · Enter list · Y year · F find");
         let txns = self.ui.entries.iter().map(|e| &e.txn);
         let t = month_totals(txns.clone(), month);
         let (small, reg, bold) =
@@ -228,28 +219,20 @@ impl App {
         c.text_centered(Point::new(MARGIN, y), Point::new(w - MARGIN, y + small), GlyphStyle::Small, if t.net() < 0 { "overspent this month" } else { "left this month" });
         y += small + 4;
         c.text_centered(Point::new(MARGIN, y), Point::new(w - MARGIN, y + big), style, &net);
-        y += big + 8;
-        for (label, v) in [("Income", t.income), ("Spending", t.expense)] {
-            self.right(y, GlyphStyle::Regular, &self.money(v));
-            self.left(MARGIN, y, 90, GlyphStyle::Regular, label);
-            y += reg + 4;
+        y += big + 4;
+        let spare = self.ui.today.and_then(|d| a_day(t.net(), month, d));
+        if let Some((amount, days)) = spare {
+            let text = if days == 1 { "and today is the last day".to_string() } else { format!("{} a day for the {days} days to come", self.money(amount)) };
+            c.text_centered(Point::new(MARGIN, y), Point::new(w - MARGIN, y + small), GlyphStyle::Small, &text);
         }
-        if let Some((spent, day)) = self.ui.month_before() {
-            let label = match day {
-                Some(d) => format!("Last month, by day {d}"),
-                None => "The month before".into(),
-            };
-            self.right(y, GlyphStyle::Small, &self.money(spent));
-            self.left(MARGIN, y, 170, GlyphStyle::Small, &label);
-            y += small + 4;
-        }
+        y += small + 6;
+        self.right(y, GlyphStyle::Small, &format!("out {}", self.money(t.expense)));
+        self.left(MARGIN, y, 160, GlyphStyle::Small, &format!("in {}", self.money(t.income)));
+        y = self.draw_run(y + small + 4, t.expense) + 4;
         let all = totals(txns.clone());
         let all_y = bottom - small;
         self.right(all_y, GlyphStyle::Small, &self.money(all.net()));
         self.left(MARGIN, all_y, 150, GlyphStyle::Small, "Balance, all months");
-        y += 4;
-        c.line(Point::new(MARGIN, y), Point::new(w - MARGIN, y));
-        y += 6;
         let mut cats = category_totals(txns, month, Kind::Expense);
         let most = cats.first().map_or(1, |c| c.1.max(1));
         for (cat, _) in &self.ui.settings.limits {
@@ -262,7 +245,7 @@ impl App {
             c.text(y, GlyphStyle::Regular, text);
             return;
         }
-        self.right(y, GlyphStyle::Small, &if t.count == 1 { "1 entry".to_string() } else { format!("{} entries", t.count) });
+        self.right(y, GlyphStyle::Small, &if t.count == 1 { "1 entry · S limits".to_string() } else { format!("{} entries · S limits", t.count) });
         self.left(MARGIN, y, 200, GlyphStyle::Bold, "Where it went");
         y += bold + 4;
         for (cat, sum) in cats {
@@ -287,6 +270,137 @@ impl App {
             }
             c.fill(Point::new(MARGIN, y + reg + 1), Point::new(MARGIN + len.max(1) as isize, y + reg + 5), PixelColor::Dark);
             y += reg + 12;
+        }
+    }
+
+    /// Spending through the month, a step for each day, with the month before
+    /// dotted behind it. Returns where it ends.
+    fn draw_run(&self, top: isize, spent: i64) -> isize {
+        let c = &self.canvas;
+        let (w, small) = (c.size().x, c.line_height(GlyphStyle::Small));
+        let month = self.ui.month;
+        let txns = || self.ui.entries.iter().map(|e| &e.txn);
+        let now = spent_by_day(txns(), month);
+        let before = if month.prev() == month { Vec::new() } else { spent_by_day(txns(), month.prev()) };
+        let old = before.last().copied().unwrap_or(0);
+        let most = old.max(spent);
+        let floor = top + 66;
+        c.line(Point::new(MARGIN, floor), Point::new(w - MARGIN, floor));
+        if most == 0 {
+            c.text_centered(Point::new(MARGIN, top + 26), Point::new(w - MARGIN, top + 26 + small), GlyphStyle::Small, "Spending draws a line here, day by day.");
+            return floor + 6;
+        }
+        let x = |day: usize| MARGIN + (w - 2 * MARGIN) * day as isize / 31;
+        let y = |v: i64| floor - (60 * v.max(0) as i128 / most as i128) as isize;
+        // Days still to come have no line.
+        let until = match self.ui.today {
+            Some(d) if month.contains(d) => (d.day as usize).max(txns().filter(|t| month.contains(t.date)).map(|t| t.date.day as usize).max().unwrap_or(0)),
+            _ => now.len(),
+        };
+        let mut rects = Vec::new();
+        for (d, &v) in now.iter().enumerate().take(until) {
+            let last = if d == 0 { 0 } else { now[d - 1] };
+            rects.push((Point::new(x(d), y(v) - 1), Point::new(x(d + 1), y(v))));
+            rects.push((Point::new(x(d), y(v)), Point::new(x(d) + 1, y(last))));
+            // Shaded below, so that it reads as a pile.
+            rects.extend((x(d) + 1..x(d + 1)).filter(|x| x % 4 == 0).map(|x| (Point::new(x, y(v)), Point::new(x, floor))));
+        }
+        for (d, &v) in before.iter().enumerate() {
+            let last = if d == 0 { 0 } else { before[d - 1] };
+            rects.extend((x(d)..x(d + 1)).step_by(3).map(|x| (Point::new(x, y(v)), Point::new(x, y(v)))));
+            rects.extend((y(v)..y(last)).step_by(3).map(|y| (Point::new(x(d), y), Point::new(x(d), y))));
+        }
+        c.fill_rects(rects, PixelColor::Dark);
+        let at = floor + 3;
+        let note = match self.ui.month_before() {
+            Some((v, Some(day))) => format!("dotted: last month, {} by day {day}", self.money(v)),
+            Some((v, None)) => format!("dotted: the month before, {}", self.money(v)),
+            None => "spent, day by day".into(),
+        };
+        self.canvas.text_centered(Point::new(MARGIN, at), Point::new(w - MARGIN, at + small), GlyphStyle::Small, &note);
+        at + small
+    }
+
+    /// A year: what came in and what went out, month by month.
+    fn draw_year(&self) {
+        let c = &self.canvas;
+        let w = c.size().x;
+        let top = c.header(&format!("Budget · {}", self.ui.month.year)) + 4;
+        let bottom = self.footer_and_status("↑↓ month · ←→ year · Enter open · F4 back");
+        let (small, reg) = (c.line_height(GlyphStyle::Small), c.line_height(GlyphStyle::Regular));
+        let txns = || self.ui.entries.iter().map(|e| &e.txn);
+        let months = self.ui.year_months().map(|m| month_totals(txns(), m));
+        let most = months.iter().map(|t| t.income.max(t.expense)).max().unwrap_or(0).max(1);
+        let year = months.iter().fold((0i64, 0i64), |a, t| (a.0.saturating_add(t.income), a.1.saturating_add(t.expense)));
+        let row = ((bottom - top - 2 * small - 16) / 12).min(34);
+        let (x0, x1) = (52, w - 84);
+        let len = |v: i64| ((x1 - x0) as i128 * v as i128 / most as i128) as isize;
+        let mut rects = Vec::new();
+        for (i, (t, m)) in months.iter().zip(self.ui.year_months()).enumerate() {
+            let y = top + i as isize * row;
+            let name = m.to_string();
+            if t.count > 0 {
+                self.right(y + (row - small) / 2, GlyphStyle::Small, &self.money(t.net()));
+                // Came in: open. Went out: solid.
+                if t.income > 0 {
+                    c.frame(Point::new(x0, y + 6), Point::new(x0 + len(t.income).max(2), y + row / 2 - 1), 1);
+                }
+                rects.push((Point::new(x0, y + row / 2 + 1), Point::new(x0 + len(t.expense), y + row - 7)));
+            }
+            self.left(MARGIN + 6, y + (row - reg) / 2, x0 - 2, GlyphStyle::Regular, name.split(' ').next().unwrap_or(""));
+            if m == self.ui.month {
+                c.frame(Point::new(MARGIN, y + 1), Point::new(w - MARGIN, y + row - 2), 2);
+            }
+        }
+        c.fill_rects(rects, PixelColor::Dark);
+        let y = top + 12 * row + 4;
+        c.text(y, GlyphStyle::Small, "Open bars came in, solid ones went out.");
+        let text = format!("The year: in {}, out {}, left {}", self.money(year.0), self.money(year.1), self.money(year.0.saturating_sub(year.1)));
+        c.text(y + small + 2, GlyphStyle::Small, &text);
+    }
+
+    fn draw_search(&mut self) {
+        let mut y = self.canvas.header("Find");
+        let bottom = self.footer_and_status("Type to find · ↑↓ choose · Enter view · F4 back");
+        let (w, reg) = (self.canvas.size().x, self.canvas.line_height(GlyphStyle::Regular));
+        self.left(MARGIN + 6, y + 5, w - 10, GlyphStyle::Regular, &format!("{}_", self.ui.query));
+        self.canvas.frame(Point::new(MARGIN, y), Point::new(w - MARGIN, y + reg + 9), 1);
+        y += reg + 14;
+        if self.ui.query.trim().is_empty() {
+            self.canvas.para(y, bottom, GlyphStyle::Regular, "Words from a note, a category or a month: cheese, food 2026, dec.");
+            return;
+        }
+        let t = totals(self.ui.hits.iter().map(|&i| &self.ui.entries[i].txn));
+        let text = match (t.count, t.income) {
+            (0, _) => "Nothing found".to_string(),
+            (n, 0) => format!("{n} found, {} spent", self.money(t.expense)),
+            (n, _) => format!("{n} found, {} spent, {} in", self.money(t.expense), self.money(t.income)),
+        };
+        y += self.canvas.text(y, GlyphStyle::Bold, &text) + 4;
+        if t.count == 0 {
+            return;
+        }
+        self.list.selected = self.ui.hit_cursor;
+        self.list.clamp(self.ui.hits.len(), self.visible_rows);
+        let labels: Vec<String> = self
+            .ui
+            .hits
+            .iter()
+            .map(|&i| {
+                let t = &self.ui.entries[i].txn;
+                let note = if t.description.is_empty() { t.category.label() } else { &t.description };
+                {
+                    let most = 19usize.saturating_sub(self.money(t.amount as i64).chars().count().saturating_sub(7)).max(4);
+                    let short = if note.chars().count() > most { format!("{}…", note.chars().take(most - 1).collect::<String>()) } else { note.to_string() };
+                    format!("{} {}  {short}", t.date.day, t.date.year_month())
+                }
+            })
+            .collect();
+        self.visible_rows = self.canvas.list(y, bottom, &labels, &self.list).max(1);
+        let row_h = reg + 4;
+        for (row, i) in self.list.visible_range(labels.len(), self.visible_rows).enumerate() {
+            let t = &self.ui.entries[self.ui.hits[i]].txn;
+            self.right(y + row as isize * row_h + 2, GlyphStyle::Regular, &format!("{}{}", t.kind.sign(), self.money(t.amount as i64)));
         }
     }
 

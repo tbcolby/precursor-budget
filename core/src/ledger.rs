@@ -230,6 +230,27 @@ pub fn spent_by<'a>(txns: impl IntoIterator<Item = &'a Transaction>, month: Year
     totals(txns.into_iter().filter(|t| month.contains(t.date) && t.date.day <= day)).expense
 }
 
+/// What had been spent in `month` by the end of each of its days.
+pub fn spent_by_day<'a>(txns: impl IntoIterator<Item = &'a Transaction>, month: YearMonth) -> Vec<i64> {
+    let mut days = vec![0i64; month.days() as usize];
+    for t in txns.into_iter().filter(|t| t.kind == Kind::Expense && month.contains(t.date)) {
+        if let Some(d) = days.get_mut(t.date.day as usize - 1) {
+            *d = d.saturating_add(t.amount as i64);
+        }
+    }
+    for i in 1..days.len() {
+        days[i] = days[i].saturating_add(days[i - 1]);
+    }
+    days
+}
+
+/// What may be spent on each day still to come, today included, to end the
+/// month at nothing: the amount and the number of days.
+pub fn a_day(left: i64, month: YearMonth, today: Date) -> Option<(i64, u8)> {
+    let days = month.days().checked_sub(today.day)? + 1;
+    (left > 0 && month.contains(today)).then_some((left / days as i64, days))
+}
+
 /// Per-category totals of one kind in one month, largest first (ties by
 /// category order). Categories with nothing are omitted.
 pub fn category_totals<'a>(
@@ -369,7 +390,7 @@ mod tests {
 
     #[test]
     fn newest_first_orders_by_date_then_seq() {
-        let mut v = vec![
+        let mut v = [
             txn(1, Kind::Expense, 1, Category::Food, (2026, 11, 1)),
             txn(3, Kind::Expense, 1, Category::Food, (2026, 10, 1)),
             txn(2, Kind::Expense, 1, Category::Food, (2026, 11, 1)),
@@ -377,5 +398,29 @@ mod tests {
         v.sort_by(newest_first);
         let seqs: Vec<u64> = v.iter().map(|t| t.seq).collect();
         assert_eq!(seqs, vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn day_by_day() {
+        let feb = YearMonth { year: 2027, month: 2 };
+        let t = |day, amount, kind: Kind| Transaction {
+            version: 1,
+            seq: 1,
+            kind,
+            amount,
+            category: kind.default_category(),
+            date: Date { year: 2027, month: 2, day },
+            description: String::new(),
+        };
+        let all = [t(1, 100, Kind::Expense), t(3, 50, Kind::Expense), t(3, 999, Kind::Income), t(28, 7, Kind::Expense)];
+        let days = spent_by_day(&all, feb);
+        assert_eq!((days.len(), days[0], days[1], days[2], days[27]), (28, 100, 100, 150, 157));
+        assert_eq!(days[9], spent_by(&all, feb, 10));
+        assert!(spent_by_day(&all, feb.next()).iter().all(|d| *d == 0));
+        let on = |day| Date { year: 2027, month: 2, day };
+        assert_eq!(a_day(2800, feb, on(1)), Some((100, 28)));
+        assert_eq!(a_day(2800, feb, on(28)), Some((2800, 1)));
+        assert_eq!((a_day(0, feb, on(5)), a_day(-5, feb, on(5)), a_day(5, feb.next(), on(5))), (None, None, None));
+        assert_eq!(a_day(5, feb, Date { year: 2027, month: 1, day: 31 }), None);
     }
 }

@@ -41,7 +41,14 @@ pub enum Screen {
     Form,
     ConfirmDelete,
     Settings,
+    /// Twelve months side by side.
+    Year,
+    /// Entries from any month, found by typing.
+    Search,
 }
+
+/// Longest search text.
+const MAX_QUERY: usize = 30;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -156,6 +163,12 @@ pub struct Ui {
     pub settings_locked: bool,
     /// Key shown by View / ConfirmDelete.
     selected: Option<String>,
+    pub query: String,
+    /// What the search found: indices into `entries`, newest first.
+    pub hits: Vec<usize>,
+    pub hit_cursor: usize,
+    /// Where View goes back to.
+    view_from: Screen,
     form_from: Screen,
     confirm_from: Screen,
     settings_before: Option<Settings>,
@@ -182,6 +195,10 @@ impl Ui {
             limit_text: Vec::new(),
             settings_locked: false,
             selected: None,
+            query: String::new(),
+            hits: Vec::new(),
+            hit_cursor: 0,
+            view_from: Screen::List,
             form_from: Screen::Summary,
             confirm_from: Screen::List,
             settings_before: None,
@@ -215,11 +232,79 @@ impl Ui {
                 self.month = e.txn.date.year_month();
             }
         }
-        if !matches!(self.screen, Screen::Summary | Screen::List | Screen::Settings) {
+        if !matches!(self.screen, Screen::Summary | Screen::List | Screen::Settings | Screen::Year | Screen::Search) {
             self.form = Form::new(Kind::Expense, self.month.first_day());
             self.screen = Screen::Summary;
         }
         self.clamp_cursor();
+        self.search();
+    }
+
+    /// Entries with every word of the query in their note, category or month.
+    fn search(&mut self) {
+        let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
+        let found = |t: &Transaction| {
+            let text = format!("{} {} {}", t.description, t.category.label(), t.date.year_month()).to_lowercase();
+            words.iter().all(|w| text.contains(w.as_str()))
+        };
+        self.hits = (0..self.entries.len()).filter(|&i| !words.is_empty() && found(&self.entries[i].txn)).collect();
+        self.hit_cursor = self.hit_cursor.min(self.hits.len().saturating_sub(1));
+    }
+
+    fn open_search(&mut self) {
+        self.query.clear();
+        self.hit_cursor = 0;
+        self.search();
+        self.screen = Screen::Search;
+    }
+
+    fn key_search(&mut self, input: Input) -> Effect {
+        match input {
+            Input::F(4) => self.screen = Screen::Summary,
+            Input::Up => self.hit_cursor = self.hit_cursor.saturating_sub(1),
+            Input::Down => self.hit_cursor = (self.hit_cursor + 1).min(self.hits.len().saturating_sub(1)),
+            Input::Enter => {
+                if let Some(e) = self.hits.get(self.hit_cursor).map(|&i| &self.entries[i]) {
+                    self.selected = Some(e.key.clone());
+                    self.view_from = Screen::Search;
+                    self.screen = Screen::View;
+                }
+            }
+            Input::Backspace if self.query.is_empty() => self.screen = Screen::Summary,
+            Input::Backspace | Input::Char(_) => {
+                match input {
+                    Input::Char(c) if !c.is_control() && self.query.chars().count() < MAX_QUERY => self.query.push(c),
+                    Input::Backspace => drop(self.query.pop()),
+                    _ => {}
+                }
+                self.hit_cursor = 0;
+                self.search();
+            }
+            _ => {}
+        }
+        Effect::None
+    }
+
+    /// The months of the year on show.
+    pub fn year_months(&self) -> [YearMonth; 12] { core::array::from_fn(|i| YearMonth { month: i as u8 + 1, ..self.month }) }
+
+    fn key_year(&mut self, input: Input) -> Effect {
+        match input {
+            i if i.is_back() => self.screen = Screen::Summary,
+            Input::Enter => self.screen = Screen::Summary,
+            Input::Up => self.set_month(self.month.prev()),
+            Input::Down => self.set_month(self.month.next()),
+            // The same month of another year, if there is such a year.
+            Input::Left => self.set_month(YearMonth::new(self.month.year - 1, self.month.month).unwrap_or(self.month)),
+            Input::Right => self.set_month(YearMonth::new(self.month.year + 1, self.month.month).unwrap_or(self.month)),
+            Input::Char('t' | 'T') => {
+                if let Some(d) = self.today {
+                    self.set_month(d.year_month());
+                }
+            }
+            _ => {}
+        }
+        Effect::None
     }
 
     /// Settings as loaded: `Ok(None)` = none saved, `Err` = unreadable (kept
@@ -326,6 +411,8 @@ impl Ui {
             Screen::Form => self.key_form(input, entropy),
             Screen::ConfirmDelete => self.key_confirm(input),
             Screen::Settings => self.key_settings(input),
+            Screen::Year => self.key_year(input),
+            Screen::Search => self.key_search(input),
         }
     }
 
@@ -338,6 +425,8 @@ impl Ui {
                 self.clamp_cursor();
                 self.screen = Screen::List;
             }
+            Input::Char('y' | 'Y') => self.screen = Screen::Year,
+            Input::Char('f' | 'F' | '/') => self.open_search(),
             Input::Char('i') | Input::Char('I') => self.start_add(Kind::Income),
             Input::Char('e') | Input::Char('E') => self.start_add(Kind::Expense),
             Input::Char('t') | Input::Char('T') => match self.today {
@@ -371,6 +460,7 @@ impl Ui {
             Input::Enter => {
                 if let Some(k) = self.cursor_entry().map(|e| e.key.clone()) {
                     self.selected = Some(k);
+                    self.view_from = Screen::List;
                     self.screen = Screen::View;
                 }
             }
@@ -381,6 +471,7 @@ impl Ui {
                     self.start_same_again(e);
                 }
             }
+            Input::Char('f' | 'F' | '/') => self.open_search(),
             Input::Char('d') | Input::Char('D') => {
                 if let Some(k) = self.cursor_entry().map(|e| e.key.clone()) {
                     self.selected = Some(k);
@@ -395,8 +486,7 @@ impl Ui {
 
     fn key_view(&mut self, input: Input) -> Effect {
         match input {
-            i if i.is_back() => self.screen = Screen::List,
-            Input::Enter => self.screen = Screen::List,
+            i if i.is_back() || i == Input::Enter => self.screen = self.view_from,
             Input::Char('e') | Input::Char('E') => {
                 if let Some(e) = self.selected() {
                     self.form = Form::from_entry(e);
@@ -672,9 +762,10 @@ impl Ui {
     pub fn on_deleted(&mut self, key: &str) {
         self.entries.retain(|e| e.key != key);
         self.selected = None;
-        self.screen = Screen::List;
+        self.screen = if self.confirm_from == Screen::View { self.view_from } else { Screen::List };
         self.status = "Deleted".into();
         self.clamp_cursor();
+        self.search();
     }
 
     pub fn on_delete_failed(&mut self, why: &str) {

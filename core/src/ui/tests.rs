@@ -8,7 +8,7 @@ fn ui() -> Ui { Ui::new(Some(d(2026, 11, 20))) }
 
 thread_local! {
     // One generator per test thread, so successive saves get distinct keys.
-    static RNG: std::cell::RefCell<XorShift> = std::cell::RefCell::new(XorShift(0x2545_f491));
+    static RNG: std::cell::RefCell<XorShift> = const { std::cell::RefCell::new(XorShift(0x2545_f491)) };
 }
 
 fn key(u: &mut Ui, i: Input) -> Effect { RNG.with(|r| u.on_key(i, &mut *r.borrow_mut())) }
@@ -560,4 +560,59 @@ fn random_keys() {
         }
     }
     assert!(saved.len() > 20);
+}
+
+#[test]
+fn search_over_all_months() {
+    let mut u = ui();
+    let e = |k: &str, y, m, note: &str, amount| Entry {
+        key: k.into(),
+        txn: Transaction { version: 1, seq: 1, kind: Kind::Expense, amount, category: Category::Food, date: Date { year: y, month: m, day: 2 }, description: note.into() },
+    };
+    u.set_entries(vec![e("a", 2026, 3, "Cheese", 100), e("b", 2025, 9, "cheese, more", 200), e("c", 2026, 3, "Bread", 1)], 0);
+    key(&mut u, Input::Char('f'));
+    assert!(u.hits.is_empty());
+    for c in "CHEE".chars() {
+        key(&mut u, Input::Char(c));
+    }
+    let found = |u: &Ui| u.hits.iter().map(|&i| u.entries[i].key.clone()).collect::<String>();
+    assert_eq!(found(&u), "ab");
+    key(&mut u, Input::Down);
+    key(&mut u, Input::Enter);
+    assert_eq!((u.screen, u.selected().unwrap().key.as_str()), (Screen::View, "b"));
+    key(&mut u, Input::Char('d'));
+    assert_eq!(key(&mut u, Input::Char('y')), Effect::Delete("b".into()));
+    u.on_deleted("b");
+    assert_eq!((u.screen, found(&u), u.hit_cursor), (Screen::Search, "a".into(), 0));
+    key(&mut u, Input::Enter);
+    key(&mut u, Input::F(4));
+    assert_eq!(u.screen, Screen::Search);
+    for _ in 0..4 {
+        key(&mut u, Input::Backspace);
+    }
+    for c in "food 2025".chars() {
+        key(&mut u, Input::Char(c));
+    }
+    assert_eq!(found(&u), "");
+    key(&mut u, Input::F(4));
+    assert_eq!(u.screen, Screen::Summary);
+}
+
+#[test]
+fn the_year_view_moves_the_month() {
+    let mut u = ui();
+    let start = u.month;
+    key(&mut u, Input::Char('y'));
+    key(&mut u, Input::Left);
+    assert_eq!(u.month, YearMonth { year: start.year - 1, ..start });
+    key(&mut u, Input::Down);
+    assert_eq!(u.month.prev(), YearMonth { year: start.year - 1, ..start });
+    assert_eq!(u.year_months()[u.month.month as usize - 1], u.month);
+    key(&mut u, Input::Char('t'));
+    key(&mut u, Input::Enter);
+    assert_eq!((u.month, u.screen), (start, Screen::Summary));
+    u.month = YearMonth { year: 1970, month: 1 };
+    key(&mut u, Input::Char('y'));
+    key(&mut u, Input::Left);
+    assert_eq!(u.month.year, 1970);
 }
