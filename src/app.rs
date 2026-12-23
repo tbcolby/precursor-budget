@@ -45,7 +45,12 @@ fn to_input(key: Key) -> Input {
     }
 }
 
+/// Said where the empty list would be.
+const UNLISTED: &str = "Couldn't read your ledger just now. Nothing was changed. Leave the app and open it again.";
+
 pub struct App {
+    /// The records couldn't be listed, which is not the same as there being none.
+    unlisted: bool,
     canvas: Canvas,
     store: Store,
     trng: Trng,
@@ -61,7 +66,7 @@ impl App {
         let mut clock = llio::LocalTime::new();
         let today = clock.get_local_time_ms().map(Date::from_epoch_ms);
         let mut app =
-            Self { canvas, store, trng, clock, ui: Ui::new(today), list: ListState::default(), visible_rows: 1 };
+            Self { unlisted: false, canvas, store, trng, clock, ui: Ui::new(today), list: ListState::default(), visible_rows: 1 };
         app.reload();
         app
     }
@@ -71,6 +76,7 @@ impl App {
     /// (Re)load every record. Runs at start and whenever a basis is locked or
     /// unlocked, so data from a locked basis leaves memory and the screen.
     pub fn reload(&mut self) {
+        self.unlisted = false;
         let mut entries = Vec::new();
         let mut unreadable = 0;
         match self.store.keys() {
@@ -94,7 +100,7 @@ impl App {
             }
             Err(e) => {
                 log::error!("couldn't list records: {:?}", e.kind());
-                self.ui.status = "Couldn't read the ledger".into();
+                self.unlisted = true;
             }
         }
         self.ui.set_entries(entries, unreadable);
@@ -157,6 +163,9 @@ impl App {
         let today = self.clock.get_local_time_ms().map(Date::from_epoch_ms);
         self.ui.set_today(today);
         self.canvas.refresh_size();
+        if self.unlisted {
+            self.reload();
+        }
         self.draw();
     }
 
@@ -165,8 +174,9 @@ impl App {
     fn footer_and_status(&self, hint: &str) -> isize {
         let mut bottom = self.canvas.footer(hint);
         let h = self.canvas.line_height(GlyphStyle::Small);
-        if !self.ui.status.is_empty() {
-            self.canvas.text(bottom - h, GlyphStyle::Small, &self.ui.status);
+        let status = if self.unlisted && self.ui.status.is_empty() { "Couldn't read what is saved. It was left alone." } else { &self.ui.status };
+        if !status.is_empty() {
+            self.canvas.text(bottom - h, GlyphStyle::Small, status);
             bottom -= h;
         }
         if self.ui.unreadable > 0 {
@@ -247,8 +257,8 @@ impl App {
             }
         }
         if cats.is_empty() {
-            let text = if t.count == 0 { "Nothing yet. E adds spending, I adds income." } else { "Nothing spent this month." };
-            c.text(y, GlyphStyle::Regular, text);
+            let text = if self.unlisted { UNLISTED } else if t.count == 0 { "Nothing yet. E adds spending, I adds income." } else { "Nothing spent this month." };
+            c.para(y, bottom, GlyphStyle::Regular, text);
             return;
         }
         self.right(y, GlyphStyle::Small, &if t.count == 1 { "1 entry · S limits".to_string() } else { format!("{} entries · S limits", t.count) });
@@ -415,7 +425,7 @@ impl App {
         let top = self.canvas.header(&format!("{} ({})", self.ui.month, idx.len()));
         let mut bottom = self.footer_and_status("Enter view · E spend · I earn · R same again · D delete");
         if idx.is_empty() {
-            self.canvas.text(top + 6, GlyphStyle::Regular, "Nothing yet. E adds spending, I adds income.");
+            self.canvas.para(top + 6, bottom, GlyphStyle::Regular, if self.unlisted { UNLISTED } else { "Nothing yet. E adds spending, I adds income." });
             return;
         }
         let clip = |s: &str, most: usize| {
