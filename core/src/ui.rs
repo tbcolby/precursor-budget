@@ -10,7 +10,7 @@
 
 use crate::date::{Date, YearMonth};
 use crate::entropy::Entropy;
-use crate::ledger::{newest_first, new_key, Category, Kind, Transaction, MAX_DESC, RECORD_VERSION};
+use crate::ledger::{newest_first, new_key, spent_by, Category, Kind, Transaction, MAX_DESC, RECORD_VERSION};
 use crate::money::{amount_input_ok, amount_to_input, parse_amount};
 use crate::settings::Settings;
 
@@ -148,6 +148,10 @@ pub struct Ui {
     /// Stored records that couldn't be read (left untouched).
     pub unreadable: usize,
     pub settings: Settings,
+    /// Row on the settings screen: the currency, then a limit per category.
+    pub settings_row: usize,
+    /// Limits as typed, one per expense category.
+    pub limit_text: Vec<String>,
     /// Settings exist but couldn't be read; never overwrite them.
     pub settings_locked: bool,
     /// Key shown by View / ConfirmDelete.
@@ -174,6 +178,8 @@ impl Ui {
             status: String::new(),
             unreadable: 0,
             settings: Settings::default(),
+            settings_row: 0,
+            limit_text: Vec::new(),
             settings_locked: false,
             selected: None,
             form_from: Screen::Summary,
@@ -261,6 +267,27 @@ impl Ui {
         }
     }
 
+    /// Spending in the month before, to compare with. For the current month
+    /// only up to today's day, which is returned too.
+    pub fn month_before(&self) -> Option<(i64, Option<u8>)> {
+        let prev = self.month.prev();
+        let txns = || self.entries.iter().map(|e| &e.txn);
+        if prev == self.month || !txns().any(|t| prev.contains(t.date)) {
+            return None;
+        }
+        let day = self.today.filter(|d| self.month.contains(*d) && d.day < self.month.days()).map(|d| d.day);
+        Some((spent_by(txns(), prev, day.unwrap_or(31)), day))
+    }
+
+    /// The same thing again a month on, ready to change and save.
+    fn start_same_again(&mut self, e: Entry) {
+        let date = e.txn.date.add_months(1);
+        self.form = Form { editing: None, date, ..Form::from_entry(&e) };
+        self.form_from = self.screen;
+        self.screen = Screen::Form;
+        self.status = "Same again, a month on. F1 saves it.".into();
+    }
+
     fn start_add(&mut self, kind: Kind) {
         self.form = Form::new(kind, self.default_date());
         self.form_from = self.screen;
@@ -319,6 +346,9 @@ impl Ui {
             },
             Input::F(2) | Input::Char('s') | Input::Char('S') => {
                 self.settings_before = Some(self.settings.clone());
+                self.settings_row = 0;
+                let typed = |c: &Category| self.settings.limit(*c).map_or(String::new(), amount_to_input);
+                self.limit_text = Kind::Expense.categories().iter().map(typed).collect();
                 self.screen = Screen::Settings;
             }
             _ => {}
@@ -346,6 +376,11 @@ impl Ui {
             }
             Input::Char('i') | Input::Char('I') => self.start_add(Kind::Income),
             Input::Char('e') | Input::Char('E') => self.start_add(Kind::Expense),
+            Input::Char('r') | Input::Char('R') => {
+                if let Some(e) = self.cursor_entry().cloned() {
+                    self.start_same_again(e);
+                }
+            }
             Input::Char('d') | Input::Char('D') => {
                 if let Some(k) = self.cursor_entry().map(|e| e.key.clone()) {
                     self.selected = Some(k);
@@ -367,6 +402,11 @@ impl Ui {
                     self.form = Form::from_entry(e);
                     self.form_from = Screen::View;
                     self.screen = Screen::Form;
+                }
+            }
+            Input::Char('r') | Input::Char('R') => {
+                if let Some(e) = self.selected().cloned() {
+                    self.start_same_again(e);
                 }
             }
             Input::Char('d') | Input::Char('D') => {
@@ -395,17 +435,45 @@ impl Ui {
     }
 
     fn key_settings(&mut self, input: Input) -> Effect {
-        match input {
-            Input::Left | Input::Right => {
-                if self.settings_locked {
-                    self.status = "Saved settings unreadable; left unchanged".into();
+        // The text of the limit on this row, if it is one.
+        let text = self.settings_row.checked_sub(1).and_then(|i| self.limit_text.get_mut(i));
+        match (input, text) {
+            (Input::Up, _) => {
+                self.settings_row = self.settings_row.saturating_sub(1);
+                Effect::None
+            }
+            (Input::Down, _) => {
+                self.settings_row = (self.settings_row + 1).min(self.limit_text.len());
+                Effect::None
+            }
+            (Input::Left | Input::Right | Input::Char(_), _) if self.settings_locked => {
+                self.status = "Saved settings unreadable; left unchanged".into();
+                Effect::None
+            }
+            (Input::Left | Input::Right, None) => {
+                self.settings.cycle_currency(if input == Input::Left { -1 } else { 1 });
+                Effect::None
+            }
+            (Input::Char(c), Some(text)) => {
+                let longer = format!("{text}{c}");
+                if amount_input_ok(&longer) {
+                    *text = longer;
                 } else {
-                    self.settings.cycle_currency(if input == Input::Left { -1 } else { 1 });
+                    self.status = "Digits and one . only, like 150 or 99.50".into();
                 }
                 Effect::None
             }
-            i if i.is_back() || i == Input::Enter => {
+            (Input::Backspace, Some(text)) if !text.is_empty() => {
+                text.pop();
+                Effect::None
+            }
+            (i, _) if i.is_back() || i == Input::Enter => {
                 self.screen = Screen::Summary;
+                if !self.settings_locked {
+                    for (c, text) in Kind::Expense.categories().iter().zip(&self.limit_text) {
+                        self.settings.set_limit(*c, parse_amount(text).unwrap_or(0));
+                    }
+                }
                 match self.settings_before.take() {
                     Some(old) if old != self.settings && !self.settings_locked => {
                         self.pending = Some(Pending::Settings(old));

@@ -139,11 +139,18 @@ impl Transaction {
         struct Version {
             version: u32,
         }
-        let v: Version = serde_json::from_slice(bytes).map_err(|_| RecordError::Parse)?;
+        // The record at the start, whatever stale bytes follow it.
+        fn first<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, RecordError> {
+            match serde_json::Deserializer::from_slice(bytes).into_iter::<T>().next() {
+                Some(Ok(t)) => Ok(t),
+                _ => Err(RecordError::Parse),
+            }
+        }
+        let v: Version = first(bytes)?;
         if v.version > RECORD_VERSION {
             return Err(RecordError::NewerVersion(v.version));
         }
-        let t: Transaction = serde_json::from_slice(bytes).map_err(|_| RecordError::Parse)?;
+        let t: Transaction = first(bytes)?;
         let ok = t.date.is_valid()
             && (1..=MAX_AMOUNT).contains(&t.amount)
             && t.category.valid_for(t.kind)
@@ -216,6 +223,11 @@ pub fn totals<'a>(txns: impl IntoIterator<Item = &'a Transaction>) -> Totals {
 /// Totals for one calendar month.
 pub fn month_totals<'a>(txns: impl IntoIterator<Item = &'a Transaction>, month: YearMonth) -> Totals {
     totals(txns.into_iter().filter(|t| month.contains(t.date)))
+}
+
+/// What was spent in `month` up to and including `day`.
+pub fn spent_by<'a>(txns: impl IntoIterator<Item = &'a Transaction>, month: YearMonth, day: u8) -> i64 {
+    totals(txns.into_iter().filter(|t| month.contains(t.date) && t.date.day <= day)).expense
 }
 
 /// Per-category totals of one kind in one month, largest first (ties by

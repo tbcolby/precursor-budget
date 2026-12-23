@@ -414,3 +414,150 @@ fn stuck_trng_never_overwrites_a_record() {
     assert_eq!(u.status, "TRNG error: not saved");
     assert_eq!(u.entries.len(), 1);
 }
+
+#[test]
+fn limits_are_typed_and_saved() {
+    let mut u = ui();
+    key(&mut u, Input::Char('s'));
+    key(&mut u, Input::Down);
+    typ(&mut u, "150");
+    key(&mut u, Input::Down);
+    typ(&mut u, "9x,");
+    assert!(u.status.contains("Digits"));
+    key(&mut u, Input::Backspace);
+    assert_eq!(u.screen, Screen::Settings, "it deletes first");
+    assert_eq!(key(&mut u, Input::Backspace), Effect::SaveSettings);
+    u.on_settings_saved(Ok(()));
+    assert_eq!(u.settings.limits, [(Category::Food, 15_000)]);
+    // Opened and closed unchanged: nothing to write.
+    key(&mut u, Input::Char('s'));
+    assert_eq!(u.limit_text[0], "150.00");
+    assert_eq!(key(&mut u, Input::Enter), Effect::None);
+    // Emptied, but the store is full: the old limit is back.
+    key(&mut u, Input::Char('s'));
+    key(&mut u, Input::Down);
+    for _ in 0..6 {
+        key(&mut u, Input::Backspace);
+    }
+    assert_eq!(key(&mut u, Input::F(4)), Effect::SaveSettings);
+    u.on_settings_saved(Err("full"));
+    assert_eq!(u.settings.limit(Category::Food), Some(15_000));
+    // Settings from a newer version stay as they are.
+    u.set_settings(Err(()));
+    key(&mut u, Input::Char('s'));
+    key(&mut u, Input::Down);
+    typ(&mut u, "5");
+    assert_eq!(key(&mut u, Input::Enter), Effect::None);
+}
+
+#[test]
+fn the_month_before_up_to_the_same_day() {
+    let mut u = ui(); // 20 November
+    assert_eq!(u.month_before(), None);
+    let e = |k: &str, a, date| entry(k, 1, Kind::Expense, a, Category::Food, date);
+    u.set_entries(
+        vec![e("a", 100, d(2026, 10, 1)), e("b", 20, d(2026, 10, 20)), e("c", 3, d(2026, 10, 31)), e("d", 7, d(2026, 9, 30))],
+        0,
+    );
+    assert_eq!(u.month_before(), Some((120, Some(20))));
+    key(&mut u, Input::Left);
+    assert_eq!(u.month_before(), Some((7, None)), "a month that is over: all of the one before");
+    // On the last day of a short month, the whole of a longer one before it.
+    u.set_today(Some(d(2026, 11, 30)));
+    key(&mut u, Input::Right);
+    assert_eq!(u.month_before(), Some((123, None)));
+}
+
+#[test]
+fn same_again_a_month_on() {
+    let mut u = ui();
+    u.set_entries(vec![entry("a", 1, Kind::Expense, 95_000, Category::Housing, d(2027, 1, 31))], 0);
+    u.month = YearMonth { year: 2027, month: 1 };
+    key(&mut u, Input::Enter);
+    key(&mut u, Input::Char('r'));
+    assert_eq!((u.screen, u.form.date, u.form.amount.as_str()), (Screen::Form, d(2027, 2, 28), "950.00"));
+    key(&mut u, Input::F(4));
+    assert_eq!(u.screen, Screen::List);
+    key(&mut u, Input::Enter);
+    key(&mut u, Input::Char('r'));
+    let Effect::Persist(k) = key(&mut u, Input::F(1)) else { panic!() };
+    u.on_persisted(Ok(()));
+    assert_ne!(k, "a");
+    assert_eq!(u.entries.len(), 2);
+    assert_eq!(u.month, YearMonth { year: 2027, month: 2 });
+}
+
+#[test]
+fn damaged_records_never_panic() {
+    let whole = entry("a", 1, Kind::Expense, 95_000, Category::Housing, d(2028, 2, 29)).txn.to_json();
+    let mut tail = whole.clone();
+    tail.extend_from_slice(b"}}\"");
+    assert!(Transaction::from_json(&tail).is_ok(), "stale bytes after a record are ignored");
+    for i in 0..whole.len() {
+        assert!(Transaction::from_json(&whole[..i]).is_err());
+        for bad in 0..=255 {
+            let mut b = whole.clone();
+            b[i] = bad;
+            if let Ok(t) = Transaction::from_json(&b) {
+                assert!(t.date.is_valid() && t.amount > 0);
+            }
+        }
+    }
+}
+
+/// Random keys with writes that fail now and then: no panic, the cursor
+/// stays on something, and memory always matches what was saved.
+#[test]
+fn random_keys() {
+    let mut u = ui();
+    let mut saved: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    let mut settings = u.settings.clone();
+    let mut s = 7u32;
+    let mut r = |n: u32| {
+        s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (s >> 8) % n
+    };
+    let letters: Vec<char> = "aedtilrsy[].x 1999".chars().collect();
+    for i in 0..60_000 {
+        let k = match r(12) {
+            0 => Input::Up,
+            1 => Input::Down,
+            2 => Input::Left,
+            3 => Input::Right,
+            4 | 5 => Input::Enter,
+            6 => Input::Backspace,
+            7 => Input::F(1 + r(4) as u8),
+            _ => Input::Char(letters[r(letters.len() as u32) as usize]),
+        };
+        let ok = r(4) > 0;
+        match key(&mut u, k) {
+            Effect::Persist(k) if ok => {
+                let bytes = u.entry(&k).unwrap().txn.to_json();
+                assert!(Transaction::from_json(&bytes).is_ok(), "it can be read back");
+                saved.insert(k, bytes);
+                u.on_persisted(Ok(()));
+            }
+            Effect::Persist(_) => u.on_persisted(Err("full")),
+            Effect::Delete(k) if ok => {
+                saved.remove(&k);
+                u.on_deleted(&k);
+            }
+            Effect::Delete(_) => u.on_delete_failed("busy"),
+            Effect::SaveSettings if ok => {
+                settings = u.settings.clone();
+                assert_eq!(Settings::from_json(&settings.to_json()), Ok(settings.clone()));
+                u.on_settings_saved(Ok(()));
+            }
+            Effect::SaveSettings => u.on_settings_saved(Err("full")),
+            _ => {}
+        }
+        u.month_before();
+        assert!(u.cursor == 0 || u.cursor < u.month_entries().len());
+        assert!(u.screen == Screen::Settings || u.settings == settings);
+        if i % 500 == 0 {
+            assert_eq!(u.entries.len(), saved.len());
+            assert!(u.entries.iter().all(|e| saved[&e.key] == e.txn.to_json()));
+        }
+    }
+    assert!(saved.len() > 20);
+}

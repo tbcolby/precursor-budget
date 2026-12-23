@@ -224,7 +224,7 @@ impl App {
         let c = &self.canvas;
         let w = c.size().x;
         let mut y = c.header(&format!("Budget · {month}")) + 6;
-        let bottom = self.footer_and_status("←→ month · E spend · I earn · Enter list · S settings");
+        let bottom = self.footer_and_status("←→ month · E spend · I earn · Enter list · S limits");
         let txns = self.ui.entries.iter().map(|e| &e.txn);
         let t = month_totals(txns.clone(), month);
         let (small, reg, bold) =
@@ -242,6 +242,15 @@ impl App {
             self.left(MARGIN, y, 90, GlyphStyle::Regular, label);
             y += reg + 4;
         }
+        if let Some((spent, day)) = self.ui.month_before() {
+            let label = match day {
+                Some(d) => format!("Last month, by day {d}"),
+                None => "The month before".into(),
+            };
+            self.right(y, GlyphStyle::Small, &self.money(spent));
+            self.left(MARGIN, y, 170, GlyphStyle::Small, &label);
+            y += small + 4;
+        }
         let all = totals(txns.clone());
         let all_y = bottom - small;
         self.right(all_y, GlyphStyle::Small, &self.money(all.net()));
@@ -249,7 +258,13 @@ impl App {
         y += 4;
         c.line(Point::new(MARGIN, y), Point::new(w - MARGIN, y));
         y += 6;
-        let cats = category_totals(txns, month, Kind::Expense);
+        let mut cats = category_totals(txns, month, Kind::Expense);
+        let most = cats.first().map_or(1, |c| c.1.max(1));
+        for (cat, _) in &self.ui.settings.limits {
+            if t.count > 0 && !cats.iter().any(|c| c.0 == *cat) {
+                cats.push((*cat, 0));
+            }
+        }
         if cats.is_empty() {
             let text = if t.count == 0 { "Nothing yet. E adds spending, I adds income." } else { "Nothing spent this month." };
             c.text(y, GlyphStyle::Regular, text);
@@ -258,15 +273,26 @@ impl App {
         self.right(y, GlyphStyle::Small, &if t.count == 1 { "1 entry".to_string() } else { format!("{} entries", t.count) });
         self.left(MARGIN, y, 200, GlyphStyle::Bold, "Where it went");
         y += bold + 4;
-        let most = cats[0].1.max(1);
         for (cat, sum) in cats {
             if y + reg + 10 > all_y {
                 break;
             }
-            self.right(y, GlyphStyle::Regular, &self.money(sum));
-            self.left(MARGIN, y, 110, GlyphStyle::Regular, cat.label());
-            // Bars compare the categories; the longest is the largest.
-            let len = ((w - 2 * MARGIN - 4) as i64).saturating_mul(sum) / most;
+            let limit = self.ui.settings.limit(cat).map(|l| l as i64);
+            let text = match limit {
+                Some(l) if sum > l => format!("{}, {} over", self.money(sum), self.money(sum - l)),
+                Some(l) => format!("{} of {}", self.money(sum), self.money(l)),
+                None => self.money(sum),
+            };
+            // Long amounts would run into the name.
+            self.right(y, if text.chars().count() > 26 { GlyphStyle::Small } else { GlyphStyle::Regular }, &text);
+            self.left(MARGIN, y, 84, GlyphStyle::Regular, cat.label());
+            // With a limit the frame is the limit. Without, bars compare the
+            // categories; the longest is the largest.
+            let full = w - 2 * MARGIN - 4;
+            let len = (full as i64).saturating_mul(sum.min(limit.unwrap_or(sum))) / limit.unwrap_or(most).max(1);
+            if limit.is_some() {
+                c.frame(Point::new(MARGIN, y + reg), Point::new(MARGIN + full, y + reg + 6), 1);
+            }
             c.fill(Point::new(MARGIN, y + reg + 1), Point::new(MARGIN + len.max(1) as isize, y + reg + 5), PixelColor::Dark);
             y += reg + 12;
         }
@@ -275,7 +301,7 @@ impl App {
     fn draw_list(&mut self) {
         let idx = self.ui.month_entries();
         let top = self.canvas.header(&format!("{} ({})", self.ui.month, idx.len()));
-        let mut bottom = self.footer_and_status("Enter view · ←→ month · E spend · I earn · D delete");
+        let mut bottom = self.footer_and_status("Enter view · E spend · I earn · R same again · D delete");
         if idx.is_empty() {
             self.canvas.text(top + 6, GlyphStyle::Regular, "Nothing yet. E adds spending, I adds income.");
             return;
@@ -318,7 +344,7 @@ impl App {
 
     fn draw_view(&self) {
         let mut y = self.canvas.header("Transaction");
-        self.footer_and_status("E edit · D delete · F4 back");
+        self.footer_and_status("E edit · R same again next month · D delete · F4 back");
         let Some(e) = self.ui.selected() else { return };
         let t = &e.txn;
         let rows = [
@@ -390,9 +416,27 @@ impl App {
 
     fn draw_settings(&self) {
         let mut y = self.canvas.header("Settings");
-        self.footer_and_status("←→ change · Enter done");
-        let line = format!("▸ Currency   {}", self.ui.settings.currency_label());
-        y += self.canvas.text(y, GlyphStyle::Regular, &line);
-        self.canvas.text(y + 6, GlyphStyle::Small, "Display only. Amounts always have two decimal places.");
+        let row = self.ui.settings_row;
+        self.footer_and_status(if row == 0 { "←→ currency · ↑↓ move · Enter done" } else { "Type a limit · ↑↓ move · Enter done" });
+        let (w, reg, small) = (self.canvas.size().x, self.canvas.line_height(GlyphStyle::Regular), self.canvas.line_height(GlyphStyle::Small));
+        let line = |y: isize, here: bool, label: &str, value: &str| {
+            self.left(MARGIN + 2, y, 150, GlyphStyle::Regular, &format!("{} {label}", if here { "▸" } else { " " }));
+            self.left(156, y, w - MARGIN, GlyphStyle::Regular, value);
+        };
+        line(y, row == 0, "Currency", self.ui.settings.currency_label());
+        y += reg + 4;
+        y += self.canvas.text(y, GlyphStyle::Small, "  Only the sign. Amounts always have two decimals.") + 12;
+        y += self.canvas.text(y, GlyphStyle::Bold, "Most to spend in a month") + 6;
+        for (i, (cat, text)) in Kind::Expense.categories().iter().zip(&self.ui.limit_text).enumerate() {
+            let here = row == i + 1;
+            let value = match (here, text.is_empty()) {
+                (true, _) => format!("{}{text}_", self.ui.currency()),
+                (_, true) => "no limit".into(),
+                _ => format!("{}{text}", self.ui.currency()),
+            };
+            line(y, here, cat.label(), &value);
+            y += reg + 6;
+        }
+        self.canvas.para(y + 6, y + 6 + 3 * small, GlyphStyle::Small, "The summary shows how much of each limit is used. Leave one empty for no limit.");
     }
 }
