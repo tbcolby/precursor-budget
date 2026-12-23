@@ -197,6 +197,12 @@ impl App {
         self.canvas.text_right(Point::new(self.canvas.size().x - MARGIN - 4, y), 200, style, text);
     }
 
+    /// The amount on a row of a list, clear of the arrows a long list has there.
+    fn amount(&self, y: isize, long: bool, text: &str) {
+        let x = self.canvas.size().x - if long { 22 } else { MARGIN + 4 };
+        self.canvas.text_right(Point::new(x, y), 200, GlyphStyle::Regular, text);
+    }
+
     /// Text from `x`, on a line that already has something at the right.
     fn left(&self, x: isize, y: isize, right: isize, style: GlyphStyle, text: &str) {
         self.canvas.text_in(Point::new(x, y), Point::new(right, y + self.canvas.line_height(style)), style, text);
@@ -400,7 +406,7 @@ impl App {
         let row_h = reg + 4;
         for (row, i) in self.list.visible_range(labels.len(), self.visible_rows).enumerate() {
             let t = &self.ui.entries[self.ui.hits[i]].txn;
-            self.right(y + row as isize * row_h + 2, GlyphStyle::Regular, &format!("{}{}", t.kind.sign(), self.money(t.amount as i64)));
+            self.amount(y + row as isize * row_h + 2, labels.len() > self.visible_rows, &format!("{}{}", t.kind.sign(), self.money(t.amount as i64)));
         }
     }
 
@@ -438,7 +444,7 @@ impl App {
         for (row, i) in self.list.visible_range(labels.len(), self.visible_rows).enumerate() {
             let t = &self.ui.entries[idx[i]].txn;
             let amount = format!("{}{}", t.kind.sign(), self.money(t.amount as i64));
-            self.right(top + row as isize * row_h + 2, GlyphStyle::Regular, &amount);
+            self.amount(top + row as isize * row_h + 2, labels.len() > self.visible_rows, &amount);
         }
     }
 
