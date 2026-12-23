@@ -7,9 +7,8 @@ use budget_core::money::format_amount;
 use budget_core::settings::{SettingsError, SETTINGS_KEY};
 use budget_core::ui::FIELDS;
 use budget_core::{Date, Effect, Entropy, EntropyError, Entry, Field, Input, Kind, Screen, Settings, Transaction, Ui};
-use core::fmt::Write;
 
-use gam::menu::{PixelColor, Point, TextBounds, TextView};
+use gam::menu::{PixelColor, Point};
 use gam::GlyphStyle;
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
@@ -204,14 +203,7 @@ impl App {
 
     /// Text ending at the right margin. Draw it before anything else on the line.
     fn right(&self, y: isize, style: GlyphStyle, text: &str) {
-        let w = self.canvas.size().x;
-        let mut tv = TextView::new(self.canvas.gid(), TextBounds::GrowableFromTr(Point::new(w - MARGIN - 4, y), 200));
-        tv.style = style;
-        tv.clear_area = false;
-        tv.draw_border = false;
-        tv.margin = Point::new(0, 0);
-        write!(tv.text, "{text}").ok();
-        self.canvas.gam().post_textview(&mut tv).ok();
+        self.canvas.text_right(Point::new(self.canvas.size().x - MARGIN - 4, y), 200, style, text);
     }
 
     /// Text from `x`, on a line that already has something at the right.

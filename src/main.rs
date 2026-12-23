@@ -46,13 +46,14 @@ fn main() -> ! {
     let store = store::Store::open(app::DICT);
     store::watch_bases(xous::connect(sid).unwrap(), AppOp::BasisChanged.to_usize().unwrap());
 
-    let mut app = app::App::new(&xns, reg.screen, store);
+    let mut app = app::App::new(&xns, reg.screen.buffered(), store);
     let mut focused = false;
 
     loop {
         let msg = xous::receive_message(sid).unwrap();
         match FromPrimitive::from_usize(msg.body.id()) {
             Some(AppOp::Redraw) => {
+                app.screen().invalidate();
                 if focused {
                     app.draw();
                 }
@@ -66,6 +67,7 @@ fn main() -> ! {
                 app.draw();
             }),
             Some(AppOp::FocusChange) => xous::msg_scalar_unpack!(msg, code, _, _, _, {
+                app.screen().invalidate();
                 match kit::focus_state(code) {
                     gam::FocusState::Foreground => {
                         focused = true;
